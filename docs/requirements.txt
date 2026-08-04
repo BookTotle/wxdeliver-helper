@@ -1,0 +1,7 @@
+# ===== 跨平台（macOS/Windows 都能装） =====
+pandas>=2.0
+openpyxl>=3.0
+
+# ===== 仅 Windows（PC 微信自动化所需） =====
+pyautogui>=0.9
+pywin32>=300
