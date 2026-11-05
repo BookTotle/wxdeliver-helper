@@ -1,7 +1,7 @@
 """
-微信批量发送工具 v4.0 — 主脚本
-功能：读 Excel → 按客户名匹配资料 → pyautogui 自动操作 PC 微信 4.x 发送
-特性：随机延迟、每日限量、断点续发、发送日志、dry-run 测试模式
+微信批量发送工具 v5.0 — 主脚本（AI 千人千面版）
+功能：读 Excel → 按客户名匹配资料 →（可选）AI 生成个性化话术 → pyautogui 自动操作 PC 微信 4.x 发送
+特性：随机延迟、每日限量、断点续发、发送日志、dry-run 测试模式、DeepSeek 文案生成 + 自动降级
 
 适配方案：pyautogui + win32gui + 剪贴板（纯键盘/鼠标自动化）
   - 不依赖 UIA / pyweixin（微信 4.1.10+ 加强了 UIA 检测，UIA 不可用）
@@ -10,16 +10,20 @@
   - 发文件：DROPFILES 格式复制到剪贴板 + Ctrl+V + Enter
 
 用法：
-  python wechat_sender.py             # 正常发送
-  python wechat_sender.py --dry-run   # 测试模式（不实际发送，只验证 Excel 和匹配）
-  python wechat_sender.py --limit 3   # 只发前 3 个（测试用）
+  python wechat_sender.py              # 正常发送（有痛点的客户自动用 AI 话术）
+  python wechat_sender.py --dry-run    # 测试模式（不实际发送，只验证 Excel 和匹配）
+  python wechat_sender.py --mock-ai    # AI 联调模式（只打印生成的话术，不碰微信）
+  python wechat_sender.py --limit 3    # 只发前 3 个（测试用）
 
 前提：
   - PC 微信 4.x 已登录且窗口可见（不要最小化）
   - 运行期间不要操作鼠标键盘（脚本会自动操控）
+  - 使用 AI 功能需配置 DEEPSEEK_API_KEY（环境变量或下方配置区）
 """
 import argparse
 import csv
+import hashlib
+import json
 import os
 import random
 import re
@@ -34,6 +38,13 @@ import win32clipboard
 import win32con
 import win32gui
 import win32process
+
+# requests 只用于 AI 文案生成。做成可选导入：
+# 没装 requests 的老用户依然可以正常用原有的发送功能，AI 功能自动跳过。
+try:
+    import requests
+except ImportError:
+    requests = None
 
 
 # ==================== 配置区（按需修改） ====================
@@ -67,6 +78,34 @@ FILE_PATH_PATTERN = re.compile(
     r'|[A-Za-z]:\\[^\n]+?\.(?:pdf|xlsx|docx|pptx|png|jpg|jpeg|gif|bmp|zip|rar|txt|csv))',
     re.IGNORECASE
 )
+
+
+# ==================== AI 文案生成配置（DeepSeek） ====================
+
+AI_ENABLED = True                          # AI 总开关。False = 全部走 Excel 默认文案
+AI_CACHE_ENABLED = True                    # 缓存生成结果，同一客户同一痛点不重复花钱
+
+# ★★★ 在这里填你的 DeepSeek API Key（sk- 开头） ★★★
+DEEPSEEK_API_KEY = ""
+# 更推荐的做法：不写进代码，改用环境变量（优先级高于上面的常量）
+#   Windows 临时生效： set DEEPSEEK_API_KEY=sk-xxxx
+#   Windows 永久生效： setx DEEPSEEK_API_KEY "sk-xxxx"
+if os.environ.get("DEEPSEEK_API_KEY"):
+    DEEPSEEK_API_KEY = os.environ["DEEPSEEK_API_KEY"].strip()
+
+DEEPSEEK_API_URL = "https://api.deepseek.com/chat/completions"
+DEEPSEEK_MODEL = "deepseek-v4-flash"       # 2026-07-24 起 deepseek-chat 已弃用，改用 v4 系列
+AI_TIMEOUT = 15                            # 单次请求超时（秒）——不能太长，否则拖慢 RPA 节奏
+AI_MAX_ATTEMPTS = 2                        # 失败重试总次数（含首次），2 = 最多调 2 次
+AI_FAIL_STREAK_LIMIT = 3                   # 连续失败 N 个客户后熔断，避免每个客户都白等 30 秒
+AI_MAX_CHARS = 100                         # 话术硬上限字数（超出自动裁剪）
+AI_TEMPERATURE = 1.0                       # 0~2，越高越发散。销售话术要多样性，建议 0.9~1.2
+AI_MAX_TOKENS = 300                        # 100 字中文约 150~200 token，留足余量
+AI_CACHE_FILE = os.path.join(os.getcwd(), "ai_cache.json")   # 话术缓存文件
+
+# 痛点列在 Excel 中的候选列名（按顺序匹配第一个存在的）
+PAIN_COL_NAMES = ["客户痛点/关注点", "客户痛点", "关注点"]
+PAIN_COL = "客户痛点/关注点"                # 统一后的内部列名
 
 
 # ==================== 剪贴板工具 ====================
@@ -591,10 +630,11 @@ def log_result(name, tags, rule_matched, status, note=""):
 def load_excel(excel_path):
     """
     加载 Excel 资料规则。
-      Sheet「资料规则」: 列 = [公司名称, 客户微信名称, 微信名映射, 资料类型, 资料内容]
+      Sheet「资料规则」: 列 = [公司名称, 客户微信名称, 微信名映射, 资料类型, 资料内容, 客户痛点/关注点]
     支持新旧两种列名结构（向后兼容）。
     搜索好友时使用「客户微信名称」（模糊搜索），
     {name} 替换时使用「微信名映射」（若留空则回退为客户微信名称）。
+    「客户痛点/关注点」为 v5.0 新增的可选列，留空则不走 AI。
     """
     if not os.path.exists(excel_path):
         print(f"错误：找不到 Excel 文件 {excel_path}")
@@ -608,7 +648,7 @@ def load_excel(excel_path):
         sys.exit(1)
 
     # 列名检测：支持新旧两种结构
-    # 新结构: 公司名称 | 客户微信名称 | 微信名映射 | 资料类型 | 资料内容
+    # 新结构: 公司名称 | 客户微信名称 | 微信名映射 | 资料类型 | 资料内容 | 客户痛点/关注点
     # 旧结构: 客户名称（微信昵称/备注） | 微信名映射 | 资料类型 | 资料内容
     col_map = {
         "search": ["客户微信名称", "客户名称（微信昵称/备注）", "客户名称"],
@@ -616,6 +656,7 @@ def load_excel(excel_path):
         "type":   ["资料类型"],
         "content":["资料内容"],
         "company":["公司名称"],
+        "pain":   PAIN_COL_NAMES,
     }
 
     def find_col(alternatives):
@@ -629,6 +670,7 @@ def load_excel(excel_path):
     type_col   = find_col(col_map["type"])
     content_col = find_col(col_map["content"])
     company_col = find_col(col_map["company"])
+    pain_col    = find_col(col_map["pain"])
 
     if not search_col:
         print(f"错误：Excel「资料规则」Sheet 缺少「客户微信名称」列。")
@@ -660,6 +702,8 @@ def load_excel(excel_path):
         rename_map[content_col] = "资料内容"
     if company_col and company_col != "公司名称":
         rename_map[company_col] = "公司名称"
+    if pain_col and pain_col != PAIN_COL:
+        rename_map[pain_col] = PAIN_COL
     if rename_map:
         rules.rename(columns=rename_map, inplace=True)
 
@@ -667,6 +711,21 @@ def load_excel(excel_path):
     for col in ["客户微信名称", "资料类型", "资料内容"]:
         if col not in rules.columns:
             rules[col] = ""
+
+    # 痛点列：缺失就补空列，保证后续 group 取值不会 KeyError
+    if PAIN_COL not in rules.columns:
+        rules[PAIN_COL] = ""
+        if pain_col is None:
+            print(f"  [提示] Excel 没有「{PAIN_COL}」列，AI 生成功能将不会触发。")
+            print(f"        需要 AI 话术的话，请加一列表头「{PAIN_COL}」并填入客户关注点。")
+    # 统一清洗：NaN / None / 空白 → 空字符串
+    rules[PAIN_COL] = (
+        rules[PAIN_COL]
+        .astype(str)
+        .str.replace(r"\s+", " ", regex=True)
+        .str.strip()
+        .replace({"nan": "", "None": "", "NaN": ""})
+    )
 
     # 处理微信名映射列（兼容 Excel 公式）
     if "微信名映射" in rules.columns:
@@ -779,6 +838,351 @@ def get_materials_for_customer(rules_df, customer_name, tags):
         materials.extend(parsed)
 
     return materials
+
+
+# ==================== AI 文案生成（DeepSeek） ====================
+#
+# 设计原则：AI 是「锦上添花」，不是「必经环节」。
+# 任何异常（没 key / 超时 / 限流 / 余额不足 / 返回空 / 返回格式异常）都必须
+# 安静地降级回 Excel 默认文案，绝不允许打断 RPA 主流程。
+#
+# 三层保护：
+#   ① 单客户层：请求超时 + 有限重试 → 失败返回 None → 调用方用默认文案
+#   ② 全局层  ：连续失败达阈值 → 熔断，本次运行内不再调用 API（省时间、省额度）
+#   ③ 致命层  ：401/402/403（Key 错、欠费）→ 立即熔断，不再做无意义的重复请求
+
+_AI_STATE = {
+    "disabled": False,      # 是否已熔断
+    "fail_streak": 0,       # 连续失败次数
+    "ok_count": 0,          # 成功次数
+    "fail_count": 0,        # 失败次数
+    "cache_hit": 0,         # 缓存命中次数
+}
+
+_AI_CACHE = None            # 懒加载的话术缓存 {md5: 话术}
+
+
+class _AiFatalError(Exception):
+    """不可恢复的 API 错误（Key 无效 / 欠费），触发本次运行内熔断。"""
+
+
+def _mask_key(key):
+    """日志里只显示 Key 的首尾，避免泄露。"""
+    if not key:
+        return "(未配置)"
+    if len(key) <= 10:
+        return key[:3] + "***"
+    return f"{key[:6]}...{key[-4:]}"
+
+
+def _build_ai_prompt(company, name, pain_point):
+    """拼 Prompt。company 为空时自动退化为只称呼客户，避免出现「未知公司」这种怪句子。"""
+    name = str(name or "").strip() or "对方"
+    pain_point = str(pain_point or "").strip()
+    company = str(company or "").strip()
+    target = f"【{company}】的【{name}】" if company else f"【{name}】"
+    return (
+        f"你是一个资深 To B 销售，现在要给{target}发微信。"
+        f"他的关注点是【{pain_point}】。"
+        f"请写一段不超过100字的跟进话术，语气自然，像真人聊天，顺便引出我们要发的资料。不要有机器味。"
+    )
+
+
+# system 提示词只约束「输出格式」，不改变业务意图：
+# 模型经常自作主张加标题、加引号、加换行、甚至编造一段 materials/xxx.pdf 路径，
+# 而微信输入框里的换行会导致粘贴后格式错乱，必须在这里一次性管住。
+AI_SYSTEM_PROMPT = (
+    "你是一名一线 To B 销售，直接输出能粘贴进微信发送的话术正文。"
+    "硬性要求："
+    "1) 只输出话术本身，不要任何解释、标题、序号、前缀或后缀；"
+    "2) 全文必须是一段话，不允许出现换行；"
+    "3) 不允许使用 Markdown 语法（不要 **、#、- 等符号）；"
+    "4) 不允许编造具体数字、案例、客户名、价格或文件路径；"
+    "5) 不超过100字，口语化，像人打字而不是写公文。"
+)
+
+
+def _clean_ai_text(text):
+    """清洗模型返回的话术。返回空串表示这条不可用。"""
+    if not text:
+        return ""
+    t = str(text).strip()
+    # 去掉模型爱加的包裹引号
+    t = t.strip('"\'“”‘’「」『』《》【】 \t\r\n')
+    # 去 Markdown 标记
+    t = t.replace("**", "").replace("__", "").replace("`", "")
+    # 折行压成单行（★关键：微信输入框里的换行会让整条消息的排版错乱）
+    t = re.sub(r"\s*\n+\s*", " ", t)
+    t = re.sub(r"[ \t]{2,}", " ", t).strip()
+    # 模型可能臆造资料路径，清掉，避免误导客户或触发文件解析
+    if FILE_PATH_PATTERN.search(t):
+        t = FILE_PATH_PATTERN.sub("", t).strip("，, ")
+    t = re.sub(r"materials[\\/][^\s，,。]*", "", t).strip()
+    # 删掉路径后会留下连续空格，再压一次（只去空格和悬空逗号，句号是正常结尾要保留）
+    t = re.sub(r"[ \t]{2,}", " ", t).strip(" ，,")
+    # 超长裁剪：优先在最后一个句末标点处断开，避免留下半句话
+    if len(t) > AI_MAX_CHARS:
+        cut = t[:AI_MAX_CHARS]
+        idx = max(cut.rfind("。"), cut.rfind("！"), cut.rfind("？"),
+                  cut.rfind("!"), cut.rfind("?"))
+        if idx >= int(AI_MAX_CHARS * 0.6):
+            t = cut[:idx + 1]
+        else:
+            # 留一个字给句号，保证总长度不超限
+            t = cut[:AI_MAX_CHARS - 1].rstrip("，,、；; ：:") + "。"
+    return t.strip()
+
+
+def generate_ai_message(company, name, pain_point):
+    """调用 DeepSeek 生成个性化跟进话术。
+
+    参数：
+        company     公司名称（可为空）
+        name        对客户的称呼，建议传「微信名映射」列（如「张总」）
+        pain_point  客户痛点/关注点
+
+    返回：
+        成功 → 话术字符串（已清洗、单行、≤ AI_MAX_CHARS 字）
+        失败 → None（调用方自动降级为 Excel 默认话术，RPA 流程不中断）
+    """
+    # ---- 前置检查：任何一项不满足都直接降级，不发请求 ----
+    if not AI_ENABLED:
+        return None
+    if _AI_STATE["disabled"]:
+        return None
+    if requests is None:
+        print("    [AI] 未安装 requests 库，降级为默认话术（pip install requests）")
+        _AI_STATE["disabled"] = True
+        return None
+    if not DEEPSEEK_API_KEY:
+        print("    [AI] 未配置 DEEPSEEK_API_KEY，降级为默认话术")
+        _AI_STATE["disabled"] = True
+        return None
+    if not str(pain_point or "").strip():
+        return None
+
+    payload = {
+        "model": DEEPSEEK_MODEL,
+        "messages": [
+            {"role": "system", "content": AI_SYSTEM_PROMPT},
+            {"role": "user", "content": _build_ai_prompt(company, name, pain_point)},
+        ],
+        "temperature": AI_TEMPERATURE,
+        "max_tokens": AI_MAX_TOKENS,
+        "stream": False,
+    }
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {DEEPSEEK_API_KEY}",
+    }
+
+    last_err = "未知错误"
+    for attempt in range(1, AI_MAX_ATTEMPTS + 1):
+        t0 = time.time()
+        try:
+            resp = requests.post(
+                DEEPSEEK_API_URL,
+                headers=headers,
+                json=payload,
+                timeout=(5, AI_TIMEOUT),   # (连接超时, 读取超时)
+            )
+            elapsed = time.time() - t0
+
+            if resp.status_code == 200:
+                # 解析容错：DeepSeek 走 OpenAI 兼容格式，正常是 choices[0].message.content
+                try:
+                    data = resp.json()
+                    raw = (data.get("choices") or [{}])[0].get("message", {}).get("content", "")
+                except (ValueError, AttributeError, IndexError, TypeError) as e:
+                    last_err = f"响应解析失败：{type(e).__name__}（返回内容不是预期的 JSON 结构）"
+                    raw = None
+
+                if raw is not None:
+                    text = _clean_ai_text(raw)
+                    if len(text) < 8:
+                        last_err = f"返回内容不可用（清洗后仅 {len(text)} 字）"
+                    else:
+                        _AI_STATE["fail_streak"] = 0
+                        _AI_STATE["ok_count"] += 1
+                        print(f"    [AI] 生成成功 {elapsed:.1f}s / {len(text)}字")
+                        return text
+
+            elif resp.status_code in (401, 403):
+                raise _AiFatalError(f"鉴权失败（HTTP {resp.status_code}），请检查 DEEPSEEK_API_KEY 是否正确")
+            elif resp.status_code == 402:
+                raise _AiFatalError("账户余额不足（HTTP 402），请先充值")
+            elif resp.status_code == 429:
+                last_err = "触发限流（HTTP 429）"
+                time.sleep(3 * attempt)          # 退避后再试
+            elif 500 <= resp.status_code < 600:
+                last_err = f"服务端错误（HTTP {resp.status_code}）"
+                time.sleep(2 * attempt)
+            else:
+                last_err = f"HTTP {resp.status_code}：{resp.text[:120]}"
+
+        except _AiFatalError as e:
+            # 致命错误：本次运行内彻底关闭 AI，后面的客户不再浪费时间去试
+            print(f"    [AI] 致命错误：{e}")
+            print(f"    [AI] 本次运行内已关闭 AI 生成，后续全部使用 Excel 默认话术")
+            _AI_STATE["disabled"] = True
+            _AI_STATE["fail_count"] += 1
+            return None
+        except requests.exceptions.Timeout:
+            last_err = f"请求超时（>{AI_TIMEOUT}s）"
+        except requests.exceptions.SSLError as e:
+            last_err = f"SSL 证书错误：{e}"
+        except requests.exceptions.ConnectionError:
+            last_err = "网络连接失败（检查网络 / 代理 / 防火墙）"
+        except Exception as e:
+            # 兜底：任何未预料的异常都不允许穿透到 RPA 主流程
+            last_err = f"{type(e).__name__}: {e}"
+
+        print(f"    [AI] 第 {attempt}/{AI_MAX_ATTEMPTS} 次失败：{last_err}")
+
+    # ---- 本次客户彻底失败 → 累计熔断计数 ----
+    _AI_STATE["fail_streak"] += 1
+    _AI_STATE["fail_count"] += 1
+    if _AI_STATE["fail_streak"] >= AI_FAIL_STREAK_LIMIT:
+        _AI_STATE["disabled"] = True
+        print(f"    [AI] 连续失败 {_AI_STATE['fail_streak']} 次，本次运行内关闭 AI 生成，全部降级为默认话术")
+    return None
+
+
+# ---------- 话术缓存（省钱 + 断点续发时话术一致） ----------
+
+
+def _ai_cache_key(company, name, pain_point):
+    raw = f"{DEEPSEEK_MODEL}|{company}|{name}|{pain_point}"
+    return hashlib.md5(raw.encode("utf-8")).hexdigest()
+
+
+def _ai_cache_load():
+    global _AI_CACHE
+    if _AI_CACHE is not None:
+        return _AI_CACHE
+    _AI_CACHE = {}
+    if AI_CACHE_ENABLED and os.path.exists(AI_CACHE_FILE):
+        try:
+            with open(AI_CACHE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                _AI_CACHE = data
+        except Exception:
+            _AI_CACHE = {}      # 缓存损坏不影响主流程，直接当空缓存
+    return _AI_CACHE
+
+
+def _ai_cache_put(key, text):
+    cache = _ai_cache_load()
+    cache[key] = text
+    if not AI_CACHE_ENABLED:
+        return
+    try:
+        with open(AI_CACHE_FILE, "w", encoding="utf-8") as f:
+            json.dump(cache, f, ensure_ascii=False, indent=1)
+    except Exception:
+        pass                # 写缓存失败无所谓，下次重新生成即可
+
+
+def generate_ai_message_cached(company, name, pain_point):
+    """带本地缓存的包装。返回 (话术 or None, 来源)。
+
+    来源取值：'cache' 命中缓存 / 'api' 新调用 / 'fallback' 失败降级
+    """
+    key = _ai_cache_key(company, name, pain_point)
+    cache = _ai_cache_load()
+    if key in cache and cache[key]:
+        _AI_STATE["cache_hit"] += 1
+        return cache[key], "cache"
+
+    text = generate_ai_message(company, name, pain_point)
+    if text:
+        _ai_cache_put(key, text)
+        return text, "api"
+    return None, "fallback"
+
+
+def apply_ai_message(materials, ai_text):
+    """把 AI 话术写进待发列表（返回新列表，不改原对象）。
+
+    规则：
+      - 已有「文字」条目 → 用 AI 话术替换第一条文字（若配了多条文字，其余保留）
+      - 只有文件/图片   → 在开头插入一条 AI 文字，先说话、再发资料
+    这样「文字+文件」「纯文件」「纯文字」三种资料类型都能正确挂上话术。
+    """
+    if not ai_text:
+        return materials
+    result, replaced = [], False
+    for mtype, content in materials:
+        if mtype == "文字" and not replaced:
+            result.append(("文字", ai_text))
+            replaced = True
+        else:
+            result.append((mtype, content))
+    if not replaced:
+        result.insert(0, ("文字", ai_text))
+    return result
+
+
+def run_mock_ai(customer_list):
+    """--mock-ai：只调 API 打印话术，不碰微信、不发任何消息。"""
+    print("\n" + "=" * 52)
+    print("  MOCK-AI 联调模式：只生成并打印话术，不会发送任何消息")
+    print("=" * 52)
+    print(f"  API  : {DEEPSEEK_API_URL}")
+    print(f"  模型 : {DEEPSEEK_MODEL}")
+    print(f"  Key  : {_mask_key(DEEPSEEK_API_KEY)}")
+    print(f"  超时 : 连接 5s / 读取 {AI_TIMEOUT}s，最多尝试 {AI_MAX_ATTEMPTS} 次")
+
+    if not DEEPSEEK_API_KEY:
+        print("\n  [失败] 未配置 API Key，两种设置方式任选其一：")
+        print("     ① 环境变量（推荐）：setx DEEPSEEK_API_KEY \"sk-xxxx\"  然后重开终端")
+        print("     ② 改脚本：把配置区的 DEEPSEEK_API_KEY = \"sk-xxxx\" 填上")
+        return
+    if requests is None:
+        print("\n  [失败] 未安装 requests，请先执行：pip install requests")
+        return
+
+    targets = [c for c in customer_list if c[4]]
+    no_pain = len(customer_list) - len(targets)
+    print(f"\n  客户总数: {len(customer_list)} | 有痛点(触发AI): {len(targets)} | 无痛点(用默认文案): {no_pain}")
+
+    if not targets:
+        print("\n  没有任何客户填写「客户痛点/关注点」，不会调用 AI。")
+        print("  请在该列填一句关注点再测，例如：图纸版本混乱 / 研发进度不可视 / BOM 对不上")
+        return
+
+    ok = fail = 0
+    t_start = time.time()
+    for i, (search_name, company, mapped_name, mats, pain_point) in enumerate(targets, 1):
+        print(f"\n  ── [{i}/{len(targets)}] {search_name} | 公司={company or '(空)'} | 称呼={mapped_name}")
+        print(f"     痛点: {pain_point}")
+        default_text = next((c for t, c in mats if t == "文字"), "")
+        if default_text:
+            brief = default_text[:50] + ("..." if len(default_text) > 50 else "")
+            print(f"     默认话术: {brief}")
+
+        t0 = time.time()
+        text, source = generate_ai_message_cached(company, mapped_name, pain_point)
+        cost = time.time() - t0
+
+        if text:
+            ok += 1
+            print(f"     [OK] 来源={source} 耗时={cost:.1f}s 字数={len(text)}")
+            print(f"      >>> {text}")
+            types = [t for t, _ in apply_ai_message(mats, text)]
+            print(f"     发送顺序: {' → '.join(types)}")
+        else:
+            fail += 1
+            print(f"     [降级] 生成失败（{cost:.1f}s），正式运行将使用 Excel 默认话术")
+
+    print("\n" + "=" * 52)
+    print(f"  MOCK-AI 完成：成功 {ok} | 降级 {fail} | 总耗时 {time.time() - t_start:.1f}s")
+    if _AI_STATE["disabled"]:
+        print("  [注意] AI 已熔断，正式运行会全程使用默认话术。请检查 Key / 余额 / 网络。")
+    if AI_CACHE_ENABLED:
+        print(f"  话术缓存: {AI_CACHE_FILE}（删掉即可强制重新生成）")
+    print("=" * 52)
 
 
 # ==================== 发送核心 ====================
@@ -915,8 +1319,15 @@ def send_to_customer(name, materials, company="", dry_run=False):
 # ==================== 环境检查 ====================
 
 
-def check_environment(dry_run=False):
-    """运行前环境检查"""
+def check_environment(dry_run=False, need_wechat=None):
+    """运行前环境检查。
+
+    dry_run     : 测试模式（跳过微信相关检查）
+    need_wechat : 是否需要微信窗口。None = 由 dry_run 决定；
+                  --mock-ai 模式要显式传 False（不碰微信，但也不是 dry_run）
+    """
+    if need_wechat is None:
+        need_wechat = not dry_run
     issues = []
 
     try:
@@ -925,7 +1336,12 @@ def check_environment(dry_run=False):
     except ImportError as e:
         issues.append(f"缺少 Python 包: {e}")
 
-    if not dry_run:
+    if requests is None:
+        issues.append("缺少 Python 包: requests（AI 文案生成需要，pip install requests）")
+    elif need_wechat and not DEEPSEEK_API_KEY:
+        print("  [提示] 未配置 DEEPSEEK_API_KEY，AI 生成不可用，将全部使用 Excel 默认话术。")
+
+    if need_wechat:
         try:
             import pyautogui
             import win32clipboard
@@ -1000,14 +1416,14 @@ def generate_excel_template():
 
     # Sheet1: 资料规则（主数据源）
     ws2 = wb.create_sheet("资料规则")
-    headers2 = ["公司名称", "客户微信名称", "微信名映射", "资料类型", "资料内容"]
+    headers2 = ["公司名称", "客户微信名称", "微信名映射", "资料类型", "资料内容", PAIN_COL]
     for c, h in enumerate(headers2, 1):
         ws2.cell(row=1, column=c, value=h)
         apply_style(ws2, 1, c, header=True)
     rule_demo = [
-        ["武汉光谷", "东一", "东总", "文字,文件", "尊敬的{name}，感谢您长期以来的支持！ materials/天禄光海报.jpg"],
-        ["深圳腾讯", "张经理", "张总", "文字", "{name}您好，这是我们近期的产品更新，欢迎了解。"],
-        ["杭州阿里巴巴", "王总", "王总", "文字,文件", "{name}您好，这里有最新的行业报告，供您参考 materials/report.pdf"],
+        ["武汉光谷", "东一", "东总", "文字,文件", "尊敬的{name}，感谢您长期以来的支持！ materials/天禄光海报.jpg", "图纸版本混乱，研发进度不可视"],
+        ["深圳腾讯", "张经理", "张总", "文字", "{name}您好，这是我们近期的产品更新，欢迎了解。", "BOM 与设计数据对不上，改一个料号要动好几个系统"],
+        ["杭州阿里巴巴", "王总", "王总", "文字,文件", "{name}您好，这里有最新的行业报告，供您参考 materials/report.pdf", ""],
     ]
     for r, row_data in enumerate(rule_demo, 2):
         for c, val in enumerate(row_data, 1):
@@ -1018,17 +1434,25 @@ def generate_excel_template():
     ws2.column_dimensions["C"].width = 16
     ws2.column_dimensions["D"].width = 12
     ws2.column_dimensions["E"].width = 60
+    ws2.column_dimensions["F"].width = 40
 
     # Sheet2: 使用说明
     ws3 = wb.create_sheet("使用说明")
     instructions = [
-        "微信批量发送工具 v4.1 - 使用说明（pyautogui / 微信 4.x）", "",
+        "微信批量发送工具 v5.0 - 使用说明（pyautogui / 微信 4.x / AI 话术）", "",
         "【资料规则 Sheet】（主数据源，每行一条规则）",
-        "  - 公司名称：客户所在公司（用于模糊搜索辅助）",
+        "  - 公司名称：客户所在公司（用于模糊搜索辅助 + AI 话术里的公司称呼）",
         "  - 客户微信名称：在微信中搜索的姓名（智能模糊搜索）",
         "  - 微信名映射：{name} 替换时使用的微信显示名（留空则自动生成为姓氏+总）",
         "  - 资料类型：文字 / 文件 / 图片 / 文字,文件（混合）",
-        "  - 资料内容：文字中 {name} 自动替换为「微信名映射」列的值；文件路径如 materials/xxx.pdf", "",
+        "  - 资料内容：文字中 {name} 自动替换为「微信名映射」列的值；文件路径如 materials/xxx.pdf",
+        "  - 客户痛点/关注点：★v5.0 新增，可留空★ 填了就走 AI 生成话术，留空就用上面的默认文字", "",
+        "【AI 话术生成 v5.0】",
+        "  1) 该列有内容 → 调 DeepSeek 按「公司 + 称呼 + 痛点」生成一段不超过100字的跟进话术",
+        "  2) 生成的话术会替换「资料内容」里的那段文字；若资料类型只有文件，则在文件前补一条文字",
+        "  3) API 超时/报错/没配 Key → 自动退回 Excel 默认文案，发送流程不会中断",
+        "  4) 先跑 python wechat_sender.py --mock-ai 联调，确认话术满意再正式发",
+        "  5) 生成结果缓存在 ai_cache.json，同一客户不会重复调用（改痛点或删缓存才会重新生成）", "",
         "【智能模糊搜索 v4.1】",
         "  脚本自动从「公司名称」和「客户微信名称」中提取最简关键词进行搜索：",
         "  - 公司名 → 去城市名 + 去公司后缀（武汉光谷→光谷）",
@@ -1038,7 +1462,9 @@ def generate_excel_template():
         "  1. 双击 微信批量发送工具.exe → 自动生成此模板",
         "  2. 打开 PC 微信 4.x 并登录（窗口不要最小化）",
         "  3. 编辑本表「资料规则」Sheet，填入客户微信名称和资料",
-        "  4. 双击 exe 开始发送（或先 --dry-run 测试匹配）", "",
+        "  4. python wechat_sender.py --mock-ai  先看 AI 话术是否符合口味",
+        "  5. python wechat_sender.py --dry-run   测试匹配（不发消息）",
+        "  6. python wechat_sender.py             正式发送", "",
         "【注意】运行期间不要操作鼠标键盘；微信窗口不要最小化；每天最多 80 人",
     ]
     for r, line in enumerate(instructions, 1):
@@ -1055,8 +1481,10 @@ def generate_excel_template():
 
 
 def main():
-    parser = argparse.ArgumentParser(description="微信批量发送工具 v4.0（pyautogui / 微信 4.x）")
+    parser = argparse.ArgumentParser(description="微信批量发送工具 v5.0（pyautogui / 微信 4.x / AI 话术）")
     parser.add_argument("--dry-run", action="store_true", help="测试模式：不实际发送，只验证 Excel 和匹配")
+    parser.add_argument("--mock-ai", action="store_true",
+                        help="AI 联调模式：只打印大模型生成的话术，不操作微信、不发消息")
     parser.add_argument("--limit", type=int, default=0, help="只发前 N 个客户（测试用，0=不限制）")
     parser.add_argument("--generate-template", action="store_true", help="生成 Excel 模板文件")
     args = parser.parse_args()
@@ -1067,20 +1495,22 @@ def main():
         return
 
     print("=" * 50)
-    print("  微信批量发送工具 v4.0 (pyautogui / 微信 4.x)")
+    print("  微信批量发送工具 v5.0 (pyautogui / 微信 4.x / AI 话术)")
     print("=" * 50)
 
     if args.dry_run:
         print("  ** 测试模式（DRY-RUN）— 不会实际发送消息 **")
+    if args.mock_ai:
+        print("  ** AI 联调模式（MOCK-AI）— 只打印 AI 话术，不操作微信 **")
 
     # 安全提示
-    if not args.dry_run:
+    if not args.dry_run and not args.mock_ai:
         print("\n  ⚠️ 运行期间脚本会自动操控鼠标键盘，请不要手动操作！")
         print("  ⚠️ Ctrl+C 可随时中断，下次运行自动跳过已发送的客户。")
 
     # 0. 环境检查
     print("\n[0/4] 环境检查...")
-    issues = check_environment(dry_run=args.dry_run)
+    issues = check_environment(dry_run=args.dry_run, need_wechat=not (args.dry_run or args.mock_ai))
     if issues:
         print("  发现问题:")
         for issue in issues:
@@ -1095,7 +1525,8 @@ def main():
 
     # 按客户微信名称分组（同一客户可能有多种资料）
     rules_grouped = rules.groupby("客户微信名称", sort=False)
-    customer_list = []  # [(search_name, company_name, mapped_name, materials, missing_files), ...]
+    # [(search_name, company_name, mapped_name, materials, pain_point), ...]
+    customer_list = []
     skip_no_match = []
     all_missing_files = []
 
@@ -1109,6 +1540,15 @@ def main():
         company_name = group.get("公司名称", pd.Series([""])).iloc[0]
         if pd.isna(company_name):
             company_name = ""
+
+        # 收集痛点：同一客户有多行时，取第一行非空的（避免被空行覆盖）
+        pain_point = ""
+        if PAIN_COL in group.columns:
+            for v in group[PAIN_COL].tolist():
+                s = str(v).strip()
+                if s and s not in ("nan", "None"):
+                    pain_point = s
+                    break
 
         # 解析所有资料
         mats = []
@@ -1126,9 +1566,14 @@ def main():
             for mtype, content, fpath in missing:
                 all_missing_files.append((search_name, mtype, content, fpath))
 
-        customer_list.append((search_name, company_name, mapped_name, mats))
+        customer_list.append((search_name, company_name, mapped_name, mats, pain_point))
 
     print(f"  待发送客户: {len(customer_list)} 人")
+    pain_count = sum(1 for c in customer_list if c[4])
+    if pain_count:
+        print(f"  其中 {pain_count} 人有「{PAIN_COL}」→ 将走 AI 生成话术")
+    else:
+        print(f"  没有客户填写「{PAIN_COL}」→ 本次全部使用 Excel 默认文案")
     if skip_no_match:
         print(f"  无匹配资料: {len(skip_no_match)} 人")
     if all_missing_files:
@@ -1141,9 +1586,14 @@ def main():
         customer_list = customer_list[:args.limit]
         print(f"  限制模式: 只处理前 {args.limit} 个客户")
 
+    # 2. AI 联调模式：只打印话术，到此结束（不碰微信）
+    if args.mock_ai:
+        run_mock_ai(customer_list)
+        return
+
     if args.dry_run:
         print("\n[DRY-RUN] 资料匹配预览:")
-        for search_name, company, mapped_name, mats in customer_list:
+        for search_name, company, mapped_name, mats, pain_point in customer_list:
             # 生成并展示模糊搜索策略
             query, debug = generate_best_search_query(company, search_name)
             query_display = f"[{query}]" if query else "[空]"
@@ -1155,6 +1605,12 @@ def main():
 
             print(f"\n  [{search_name}] 公司={company} | 映射名={mapped_name} | 资料={len(mats)}条")
             print(f"    →  微信搜索词: {query_display} (策略:{strategy}){fuzzy_str}{first_str}")
+            # DRY-RUN 不调 API（不花钱），只提示会不会走 AI
+            if pain_point:
+                print(f"    痛点: {pain_point}")
+                print(f"    AI : 会调用大模型生成话术，替换下方「文字」条目（失败则用原文）")
+            else:
+                print(f"    AI : 未填痛点，使用默认文案")
             for mtype, content in mats:
                 if mtype == "文字":
                     print(f"    文字: {content[:50]}{'...' if len(content) > 50 else ''}")
@@ -1219,7 +1675,7 @@ def main():
     # 禁用 pyautogui 安全暂停（避免发送中误触发）
     pyautogui.PAUSE = 0.1
 
-    for search_name, company_name, mapped_name, mats in customer_list:
+    for search_name, company_name, mapped_name, mats, pain_point in customer_list:
         # 已发过，跳过
         if search_name in sent_set:
             continue
@@ -1228,6 +1684,17 @@ def main():
         if success_count >= DAILY_LIMIT:
             print(f"\n已达到每日限额 {DAILY_LIMIT}，停止发送。")
             break
+
+        # ★★ AI 个性化话术（在搜索好友之前做，不占用微信窗口焦点时间）★★
+        #    有痛点才调用；任何失败都自动降级为 Excel 默认文案，主流程不中断。
+        ai_note = ""
+        if pain_point:
+            ai_text, ai_source = generate_ai_message_cached(company_name, mapped_name, pain_point)
+            if ai_text:
+                mats = apply_ai_message(mats, ai_text)
+                ai_note = f"AI话术[{ai_source}]:{ai_text}"
+            else:
+                ai_note = "AI降级:使用Excel默认文案"
 
         # 资料描述
         rule_desc = ", ".join([f"{t}:{c[:20]}" for t, c in mats])
@@ -1239,7 +1706,7 @@ def main():
         print(f"-> {status}")
 
         if status == "成功":
-            log_result(search_name, company_name, rule_desc, "成功")
+            log_result(search_name, company_name, rule_desc, "成功", ai_note)
             success_count += 1
             sent_this_session += 1
         elif status == "已删除":
@@ -1271,6 +1738,10 @@ def main():
     print(f"  发送完毕！")
     print(f"  本次成功: {sent_this_session} | 已删除: {deleted_count} | 跳过: {skip_count} | 失败: {fail_count}")
     print(f"  今日累计: {success_count}/{DAILY_LIMIT}")
+    if _AI_STATE["ok_count"] or _AI_STATE["fail_count"] or _AI_STATE["cache_hit"]:
+        print(f"  AI 话术: 新生成 {_AI_STATE['ok_count']} | 缓存命中 {_AI_STATE['cache_hit']} | 降级 {_AI_STATE['fail_count']}")
+        if _AI_STATE["disabled"]:
+            print(f"  [注意] AI 中途熔断，部分客户使用了默认文案")
     print(f"  日志: {get_log_path()}")
     print("=" * 50)
 

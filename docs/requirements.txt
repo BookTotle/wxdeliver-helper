@@ -2,6 +2,9 @@
 pandas>=2.0
 openpyxl>=3.0
 
+# ===== AI 文案生成（v5.0 新增，调 DeepSeek 用） =====
+requests>=2.28
+
 # ===== 仅 Windows（PC 微信自动化所需） =====
 pyautogui>=0.9
 pywin32>=300
