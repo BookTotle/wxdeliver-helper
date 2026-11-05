@@ -58,3 +58,8 @@ dist/
 .idea/
 Thumbs.db
 .DS_Store
+
+# ---- 8. v6.0 运行产物（含客户信息与聊天截图，一律不入库）----
+send_log_v6/
+verify_shots/
+verify_report.csv
